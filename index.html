@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ガチャ×2人レイド（試作）</title>
+  <style>
+    body{font-family:system-ui,-apple-system;margin:0;padding:18px;background:#111;color:#fff}
+    .box{max-width:520px;margin:auto;background:#1b1b1b;border-radius:16px;padding:16px}
+    input,button{width:100%;padding:14px;font-size:18px;border-radius:12px;border:none;margin-top:10px}
+    button{background:#2b7cff;color:#fff;font-weight:800}
+    .row{display:flex;gap:10px}
+    .row>*{flex:1}
+    .big{font-size:26px;font-weight:900;text-align:center;margin:10px 0}
+    .atk{background:#00c853;font-size:26px}
+    .muted{opacity:.8;font-size:14px}
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h2>🔥2人レイド（試作）</h2>
+
+    <div id="join">
+      <div class="muted">iPhoneとiPadで同じ部屋番号に入ってね</div>
+      <div class="row">
+        <button id="make">部屋を作る</button>
+        <button id="enter">部屋に入る</button>
+      </div>
+      <input id="room" placeholder="部屋番号（4ケタ）" inputmode="numeric" />
+      <input id="name" placeholder="名前（例 しょうま）" />
+    </div>
+
+    <div id="raid" style="display:none;">
+      <div class="big">部屋：<span id="roomShow"></span></div>
+      <div class="big">ボスHP：<span id="bossHP">---</span></div>
+      <div class="big">自分HP：<span id="myHP">---</span></div>
+      <div class="big">相手HP：<span id="opHP">---</span></div>
+
+      <button id="start">スタート</button>
+      <button id="attack" class="atk" disabled>⚔️ 攻撃！</button>
+      <button id="heal" disabled>💊 回復</button>
+      <button id="reset">リセット</button>
+
+      <div class="big" id="msg"></div>
+      <div class="muted" id="log"></div>
+    </div>
+  </div>
+
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-app.js";
+  import { getDatabase, ref, set, onValue, update, get } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-database.js";
+
+  // ★ここをFirebaseの設定に置き換える！
+  const firebaseConfig = {
+    apiKey: "YOUR_API_KEY",
+    authDomain: "YOUR_PROJECT.firebaseapp.com",
+    databaseURL: "https://YOUR_PROJECT-default-rtdb.firebaseio.com",
+    projectId: "YOUR_PROJECT",
+    storageBucket: "YOUR_PROJECT.appspot.com",
+    messagingSenderId: "YOUR_SENDER_ID",
+    appId: "YOUR_APP_ID"
+  };
+
+  const app = initializeApp(firebaseConfig);
+  const db = getDatabase(app);
+  const $ = (id)=>document.getElementById(id);
+
+  let room = "";
+  let myId = "";
+  let myName = "";
+  let playing = false;
+
+  const BOSS_MAX = 500;
+
+  function rand4(){
+    return String(Math.floor(1000 + Math.random()*9000));
+  }
+
+  async function enterRoom(r){
+    room = r;
+    myName = $("name").value.trim() || "プレイヤー";
+    myId = crypto.randomUUID();
+
+    $("join").style.display="none";
+    $("raid").style.display="block";
+    $("roomShow").textContent = room;
+
+    const base = ref(db, `rooms/${room}`);
+
+    // 部屋の初期化（なければ）
+    const snap = await get(base);
+    if(!snap.exists()){
+      await set(base, {
+        status: "waiting",
+        bossHP: BOSS_MAX,
+        updatedAt: Date.now(),
+        log: "部屋が作られた！"
+      });
+    }
+
+    // 自分参加
+    await update(ref(db, `rooms/${room}/players/${myId}`), {
+      name: myName,
+      hp: 100,
+      atk: 20
+    });
+
+    // 監視
+    onValue(base, (s)=>{
+      const data = s.val();
+      if(!data) return;
+
+      $("bossHP").textContent = data.bossHP ?? "---";
+      $("log").textContent = data.log ?? "";
+
+      const players = data.players || {};
+      const ids = Object.keys(players);
+
+      const me = players[myId];
+      if(me) $("myHP").textContent = me.hp ?? 0;
+
+      const opId = ids.find(x=>x!==myId);
+      if(opId){
+        $("opHP").textContent = players[opId].hp ?? 0;
+      }else{
+        $("opHP").textContent = "---";
+      }
+
+      playing = data.status === "playing";
+      $("attack").disabled = !playing;
+      $("heal").disabled = !playing;
+
+      if(data.status === "ended"){
+        $("attack").disabled = true;
+        $("heal").disabled = true;
+        $("msg").textContent = (data.bossHP<=0) ? "🏆 勝利！" : "😭 敗北…";
+      }else{
+        $("msg").textContent = "";
+      }
+    });
+  }
+
+  $("make").onclick = async ()=>{
+    const r = rand4();
+    $("room").value = r;
+    await enterRoom(r);
+  };
+
+  $("enter").onclick = async ()=>{
+    const r = $("room").value.trim();
+    if(!/^\d{4}$/.test(r)){
+      alert("4ケタの部屋番号にしてね！");
+      return;
+    }
+    await enterRoom(r);
+  };
+
+  $("start").onclick = async ()=>{
+    const base = ref(db, `rooms/${room}`);
+    await update(base, { status:"playing", log:`${myName} が開始！` });
+
+    // ボスの自動攻撃（スタート押した人の端末が担当）
+    const interval = setInterval(async ()=>{
+      const snap = await get(base);
+      const data = snap.val();
+      if(!data || data.status!=="playing"){ clearInterval(interval); return; }
+
+      // 全員に5ダメ
+      const players = data.players || {};
+      for(const pid of Object.keys(players)){
+        const hp = players[pid].hp ?? 0;
+        await update(ref(db, `rooms/${room}/players/${pid}`), { hp: Math.max(0, hp-5) });
+      }
+
+      // 全員HP0なら終了
+      const snap2 = await get(base);
+      const data2 = snap2.val();
+      const ps = data2.players || {};
+      const allDead = Object.keys(ps).length>=1 && Object.values(ps).every(p => (p.hp??0)<=0);
+      if(allDead){
+        await update(base, { status:"ended", log:"全滅…" });
+        clearInterval(interval);
+      }
+    }, 3000);
+  };
+
+  $("attack").onclick = async ()=>{
+    const base = ref(db, `rooms/${room}`);
+    const snap = await get(base);
+    const data = snap.val();
+    if(!data || data.status!=="playing") return;
+
+    const my = data.players?.[myId];
+    if(!my || (my.hp??0)<=0) return;
+
+    let dmg = my.atk ?? 20;
+    if(Math.random() < 0.2) dmg = Math.floor(dmg * 1.5); // 20%クリティカル
+
+    const newHP = Math.max(0, (data.bossHP ?? BOSS_MAX) - dmg);
+    await update(base, { bossHP: newHP, log: `${myName} の攻撃！ ${dmg}ダメ` });
+
+    if(newHP<=0){
+      await update(base, { status:"ended", log:"ボス撃破！！" });
+    }
+  };
+
+  $("heal").onclick = async ()=>{
+    const pRef = ref(db, `rooms/${room}/players/${myId}`);
+    const snap = await get(pRef);
+    const hp = snap.val()?.hp ?? 0;
+    await update(pRef, { hp: Math.min(100, hp + 15) });
+    await update(ref(db, `rooms/${room}`), { log: `${myName} は回復した！` });
+  };
+
+  $("reset").onclick = async ()=>{
+    const base = ref(db, `rooms/${room}`);
+    await update(base, { status:"waiting", bossHP:BOSS_MAX, log:"リセットされた" });
+    await update(ref(db, `rooms/${room}/players/${myId}`), { hp:100 });
+  };
+</script>
+</body>
+</html>
